@@ -1,0 +1,294 @@
+# PLAN
+
+POSIX lexing with derivatives, in the order I would explain it out loud.
+Everything here follows Christian Urban, "POSIX Lexing with Derivatives of
+Regular Expressions", Journal of Automated Reasoning 67(3), 2023. The paper
+uses `r\c` for the derivative of `r` by `c` and `|v|` for the string a value
+stands for. I use the same names in the code so the two can be read together.
+
+## Files
+
+- `posix_lexer.py` the implementation: values, regexes, parser, nullable,
+  derivative, mkeps, inj, lexer.
+- `test_posix_lexer.py` the tests. `python3 -m unittest test_posix_lexer -v`
+- `demo.py` the guided tour. `python3 demo.py` prints it; `python3 demo.py -i`
+  lets you type patterns by hand.
+- `demo-output.txt` what the tour prints, so you have the output to show even
+  without running anything.
+
+## 1. Values
+
+A matcher that only says yes or no throws away the interesting part. A value
+says *how* the regex matched: which side of an alternation was taken, where a
+concatenation was split, how many times a star looped and what each loop
+matched.
+
+```
+v := Empty | Char c | Left v | Right v | Seq v1 v2 | Stars vs
+```
+
+`flatten(v)` turns a value back into the string it stands for. That function is
+the whole reason values are trustworthy: if a value flattens to the input
+string, it is an honest record of the match.
+
+## 2. Regexes
+
+```
+r := 0 | 1 | c | r1 + r2 | r1 . r2 | r* | JcsK | r{n} | r{..n} | r{n..} | r{n..m}
+```
+
+`0` matches nothing, `1` (eps) matches only the empty string, `c` is one
+character, `JcsK` is a character set. The four bounded repetitions all share one
+constructor `Rep(inner, low, high)`, with `high = None` meaning no upper bound.
+
+In code the constructors are `Empty`, `Eps`, `Chr`, `Charset`, `Cat`, `Alt`,
+`Star`, `Rep`. `show()` prints a regex back in the paper's notation, and the
+parser reads that notation back, so printing and parsing round trip.
+
+The parser also accepts `+` and `?`, which it rewrites to `r.r*` and `r|1`.
+That is a rewrite on regexes, done once at parse time. It does not touch
+derivatives or values, so it cannot break anything.
+
+## 3. nullable
+
+`nullable r` asks: can `r` match the empty string?
+
+```
+nullable 0       = False
+nullable 1       = True
+nullable c       = False
+nullable (r1+r2) = nullable r1 or nullable r2
+nullable (r1.r2) = nullable r1 and nullable r2
+nullable r*      = True
+nullable JcsK    = False
+```
+
+For bounded repetition, `r{low..high}` is nullable when the lower bound is 0,
+or when `r` itself is nullable (because then all `low` copies can be empty).
+
+`nullable` is the only place that decides whether a match exists at all. The
+derivative moves the regex along the string; `nullable` reads off the answer at
+the end.
+
+## 4. derivative
+
+`r\c` is the regex for what is still left to match after eating one character
+`c`.
+
+```
+0\c       = 0
+1\c       = 0
+d\c       = if c = d then 1 else 0
+(r1+r2)\c = (r1\c) + (r2\c)
+(r1.r2)\c = if nullable r1 then (r1\c).r2 + (r2\c) else (r1\c).r2
+(r*)\c    = (r\c).r*
+JcsK\c    = if c in cs then 1 else 0
+```
+
+The concatenation clause is the one to look at twice. If `r1` can match the
+empty string, then after eating `c` there are two possibilities: `c` was part
+of `r1`, or `r1` matched nothing and `c` belonged to `r2`. Both have to stay in
+the derivative, so the derivative becomes an alternation. Which one really
+happened is decided later, by the value.
+
+Bounded repetitions follow the paper:
+
+```
+r{n}\c     = 0                       if n = 0, else (r\c).r{n-1}
+r{..n}\c   = 0                       if n = 0, else (r\c).r{..n-1}
+r{n..}\c   = (r\c).r*                if n = 0, else (r\c).r{n-1..}
+r{n..m}\c  = 0                       if m < n
+           = (r\c).r{..m-1}          if n = 0
+           = (r\c).r{n-1..m-1}       otherwise
+```
+
+## 5. mkeps
+
+If `nullable r` holds, `mkeps r` builds a value for how `r` matches the empty
+string.
+
+```
+mkeps 1       = Empty
+mkeps (r1.r2) = Seq (mkeps r1) (mkeps r2)
+mkeps (r1+r2) = if nullable r1 then Left (mkeps r1) else Right (mkeps r2)
+mkeps r*      = Stars []
+```
+
+The alternation clause is already a POSIX decision. When both sides can match
+the empty string, take the left one. That is the priority rule from the paper's
+introduction.
+
+For `r{low..high}` we build the shortest list we can get away with: `low` copies
+of `mkeps r`.
+
+## 6. inj
+
+`inj r c v` takes a value `v` for `r\c` and rebuilds a value for `r`, putting
+the character `c` back in front. This is the inverse of the derivative, but on
+values instead of regexes.
+
+```
+(1) inj d c (Empty)                  = Char c
+(2) inj JcsK c (Empty)               = Char c
+(3) inj (r1+r2) c (Left v1)          = Left (inj r1 c v1)
+(4) inj (r1+r2) c (Right v2)         = Right (inj r2 c v2)
+(5) inj (r1.r2) c (Seq v1 v2)        = Seq (inj r1 c v1) v2
+(6) inj (r1.r2) c (Left (Seq v1 v2)) = Seq (inj r1 c v1) v2
+(7) inj (r1.r2) c (Right v2)         = Seq (mkeps r1) (inj r2 c v2)
+(8) inj r* c (Seq v (Stars vs))      = Stars (inj r c v :: vs)
+```
+
+Clauses (5), (6) and (7) are the three shapes the concatenation derivative can
+have. If `r1` is not nullable, the derivative is `(r1\c).r2` and the value is a
+`Seq`, which is clause (5). If `r1` is nullable, the derivative is an
+alternation, so the value is a `Left` or a `Right`. The `Left` case is still a
+`Seq` underneath (the left branch of the alternation is itself a concatenation),
+which is clause (6). The `Right` case is clause (7), and that is the one that
+calls `mkeps`.
+
+### Why clause (7) has to call mkeps
+
+In the `Right` case, the value we are holding says: the character was eaten by
+`r2`, and `r1` contributed nothing. So the value for the whole thing must be
+
+```
+Seq (a value for r1) (inj r2 c v2)
+```
+
+The second half is fine, we can build it. The first half is the problem: the
+derivative threw `r1` away when it took the right branch, so there is no value
+for `r1` in `v` to reuse. We need a value for `r1` that matches the empty
+string, and there is exactly one function that produces such a thing. That is
+`mkeps r1`.
+
+If you tried to write something else there, say `Empty`, the value would be
+wrong for two reasons: it is not a value of `r1` unless `r1` happens to be eps,
+and its flattened string would drop whatever `r1` really is.
+
+Concretely, `(eps|a).a` on `"a"`:
+
+- the derivative is `(empty.a) + eps`
+- only the right side is nullable, so `mkeps` gives `Right Empty`
+- `inj` matches clause (7) and produces `Seq (mkeps (eps|a)) (Char a)`
+- `mkeps (eps|a)` is `Left Empty`, so the answer is `Seq (Left Empty) (Char a)`
+
+That `Left Empty` was never computed on the way down the string. It is built on
+the way back up, inside `inj`. There is a named test for this,
+`test_epsilon_or_a_then_a_uses_mkeps_inside_inj`, and a second one that shows
+the derivative which forces it.
+
+## 7. The lexer
+
+```
+lexer r []       = if nullable r then Some (mkeps r) else None
+lexer r (c :: s) = case lexer (r\c) s of
+                     None   => None
+                   | Some v => Some (inj r c v)
+```
+
+Eat characters going down, build the value coming back up. `None` means no
+match. That is the whole algorithm.
+
+In the code the function is `lex`. `match` is the same function under the name
+the assignment uses: it returns a value, or `None`. `accepts` is the plain
+yes/no version, for when the value itself is not interesting.
+
+The paper's recursive clauses are in the file too, as `lex_recursive`, so you
+can read them side by side with the paper. `lex` itself is the same algorithm
+written as a loop, because the recursion runs out of stack somewhere around 900
+characters. A test checks that the loop and the recursion always agree.
+
+### A note on the derivative for concatenation
+
+Since `(r1.r2)\c` grows an alternation every time `r1` is nullable, derivatives
+get bigger as the string gets longer. That is expected, and it is why the paper
+talks about simplification at all. For the strings in the tests this is not a
+problem. For long inputs it is the reason you would want the simplification
+rules discussed in section 10.
+
+## 8. The self-check
+
+`lex_checked` calls `lex` and then asserts that `flatten(v) == s`. It is the
+statement of Lemma 4 in the paper, run on every single call. Without it, a
+mistake in `derivative`, `mkeps` or `inj` tends to produce a value that looks
+perfectly reasonable and is silently wrong. With it, the mistake shows up the
+first time it happens.
+
+## 9. What the demo cases show
+
+| pattern | input | value | why it is interesting |
+| --- | --- | --- | --- |
+| `a` | `"a"` | `Char a` | the simplest possible match |
+| `a` | `"b"` | `None` | the simplest possible rejection |
+| `a*` | `""` | `Stars []` | a star matches the empty string with zero iterations |
+| `a\|a` | `"a"` | `Left (Char a)` | a tie goes to the left branch |
+| `(eps\|a).a` | `"a"` | `Seq (Left Empty) (Char a)` | the `mkeps`-inside-`inj` case |
+| `(a\|ab).c` | `"abc"` | `Seq (Right (Seq a b)) (Char c)` | the longer branch wins |
+| `(a\|aa)*` | `"aa"` | `Stars [Right (Seq a a)]` | one long iteration beats two short ones |
+
+## 9b. What the tests cover
+
+`python3 -m unittest test_posix_lexer -v` runs 37 tests, all passing.
+
+- the four cases the assignment asks for: a literal match and a rejection, an
+  empty match against a star, a tied `a|a` returning the left branch, and
+  `(eps|a).a` matching one character by taking eps on the left. The last one is
+  `test_epsilon_or_a_then_a_uses_mkeps_inside_inj`, with a comment walking
+  through it and a companion test that prints the derivative forcing it.
+- longest match: `(a|ab).c` and `(a|aa)*`.
+- character sets, ranges and negated sets, plus a small identifier pattern.
+- all four bounded repetitions, including the rejections.
+- `+` and `?`, the empty set, and the parser (precedence, parens, escapes,
+  print/parse round trip).
+- the self-check on a dozen pattern/string pairs: every value must flatten back
+  to the input.
+- a randomised cross-check: 200 random small regexes against 10 strings each,
+  comparing only the yes/no answer with Python's own `re` module. `re` is not a
+  POSIX matcher so it cannot check which value we produce, but it is a good
+  independent check of `nullable` and `derivative`. Every one of those 2000
+  calls also runs the flatten check.
+
+## 10. What is deliberately not in this first slice
+
+- **No simplification of derivatives.** This is the one thing to be careful
+  about. Section 5 of the paper ("Optimisations") gives the rules
+
+  ```
+  0+r => r      0.r => 0      r+r => r
+  r+0 => r      r.0 => 0      1.r => r
+                                 r.1 => r
+  ```
+
+  and then says why you cannot just apply them: if you simplify a derivative
+  and then compute a value, you get a value for the simplified regex, not for
+  the original one. The paper's fix is that simplification has to return a
+  *rectification function* alongside the simplified regex, and that function
+  repairs the value afterwards (for example, when `r1 = r2` it simplifies
+  `r1+r2` to `r1` and repairs the value with `F Left`). Without that pairing,
+  `inj` sees a value whose shape no longer matches the regex it is being
+  injected into. In this slice we do not simplify at all, so the shapes always
+  match. Adding simplification later means adding the rectification functions
+  with it. (The paper also notes that it does not simplify under stars,
+  because that makes the algorithm slower, not faster.)
+- **No records** (`l : r` pairs), so no token-level lexing yet. Records are in
+  section 6 of the paper. This slice matches whole strings only.
+- **No wildcard `.`**, because "any character" needs a declared alphabet to
+  know what "any" means. A dot in a pattern means concatenation here, so write
+  `\.` for a literal dot.
+
+Character sets and bounded repetitions are in, following section 6 of the
+paper: `JcsK` for sets, and the four bounded forms with their derivative,
+mkeps and inj clauses.
+
+## 11. What is still open and needs you
+
+- **The GitHub side.** A repo with the code and a `v1.0` tag is your step; this
+  folder is not a repo and nothing has been published.
+- **Course details I could not check from your materials:** the exact repo name
+  the submission form expects, whether the repo has to be public, and what the
+  Dec 13 discussion actually asks for. Check those on the course page before
+  you submit, and tell me if the form wants something specific.
+- **Defending the code.** The tests and this plan are written so you can walk
+  through the definitions in order. If any sentence here does not sound like
+  something you would say, change it. It is your submission, and you have to
+  say it out loud on the 13th.
